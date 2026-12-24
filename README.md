@@ -234,9 +234,15 @@ flowchart LR
 - 一个或多个已注册的 CodeBuddy 账号，用于 OAuth 登录
 - 宿主机 Go ≥ 1.22（仅从源码构建时需要）
 
+### MasZR 自动构建
+
+推送到 `main` 后，GitHub Actions 的 `go-binaries` 工作流会执行测试、静态检查及密钥并发测试，随后构建 Linux、macOS 和 Windows 程序。也可以在 Actions 页面选择该工作流，点击 Run workflow 手动构建。
+
+在运行记录的 Artifacts 区域选择目标平台，产物保留 30 天。Linux amd64 服务器使用 `linux-amd64.tar.gz` 结尾的包。解压后运行 `sha256sum -c SHA256SUMS`，并用 `go version -m wb2api` 核对提交。升级前备份原程序、`config.json`、账号和数据目录。确认空闲后替换可执行文件并重启服务，核对账号、旧密钥和模型列表。
+
 ### 方式〇：GHCR 镜像（免克隆免构建）
 
-CI 会自动构建多架构镜像（`amd64` / `arm64`）并发布到 GHCR，`git clone` 之外的部署路径：
+推送 `v*` 标签或手动运行 `docker-ghcr` 工作流可构建并发布多架构镜像（`amd64` / `arm64`）。以下示例使用主分支手动发布的镜像。
 
 ```bash
 # 1. 准备配置与数据目录
@@ -247,7 +253,7 @@ mkdir -p auths data && cp config.example.json config.json
 docker run -d --name workbuddy2api \
   -p 7863:7863 -e TZ=Asia/Shanghai \
   -v ./auths:/app/auths -v ./data:/app/data -v ./config.json:/app/config.json \
-  ghcr.io/linguo2625469/workbuddy2api-panel:latest
+  ghcr.io/maszr-art/workbuddy2api-panel:latest
 
 # 3. 健康检查（无可用账号时返回 503）
 curl -s http://localhost:7863/healthz
@@ -256,14 +262,14 @@ curl -s http://localhost:7863/healthz
 > **首次发布后须将包设为公开**：GitHub 仓库页 → Packages → `workbuddy2api-panel` →
 > Package settings → Change visibility → Public，否则拉取需要 `docker login ghcr.io`。
 >
-> 镜像 tag 规则：`main` 分支推送 `latest` / `main` / `sha-xxxxxx`；打 `v*` tag 额外发布
+> 手动选择 `main` 分支发布 `latest` / `main` / `sha-xxxxxx`。打 `v*` tag 额外发布
 > `1.2.3` / `1.2` / `1` 语义化版本；PR 仅构建验证、不推送。
 
 ### 方式一：Docker Compose（推荐服务器部署）
 
 ```bash
 # 1. 克隆
-git clone https://github.com/linguo2625469/workbuddy2api-panel.git
+git clone https://github.com/masZR-art/workbuddy2api-panel.git
 cd workbuddy2api-panel
 
 # 2. 准备配置（compose 挂载此文件，缺失会导致容器启动失败）
