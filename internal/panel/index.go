@@ -11,7 +11,10 @@
 package panel
 
 import (
+	"bytes"
+	"crypto/sha256"
 	_ "embed"
+	"fmt"
 	"net/http"
 )
 
@@ -35,6 +38,19 @@ var mobileCSS []byte
 
 //go:embed mobile.js
 var mobileJS []byte
+
+// Version each embedded asset once so a cached script cannot outlive its matching HTML.
+var versionedIndex = func() []byte {
+	page := indexHTML
+	for name, data := range map[string][]byte{
+		"app.js": appJS, "keys.js": keysJS, "mobile.js": mobileJS, "mobile.css": mobileCSS,
+	} {
+		sum := sha256.Sum256(data)
+		url := fmt.Sprintf(`"%s?v=%x"`, name, sum[:8])
+		page = bytes.ReplaceAll(page, []byte(`"`+name+`"`), []byte(url))
+	}
+	return page
+}()
 
 // csp 内容安全策略（严格版，无需 unsafe-inline）：
 //   - default-src 'none'        默认全禁，逐个开口
@@ -65,8 +81,9 @@ func setSecurityHeaders(w http.ResponseWriter) {
 func (p *Panel) index(w http.ResponseWriter, r *http.Request) {
 	setSecurityHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(indexHTML)
+	_, _ = w.Write(versionedIndex)
 }
 
 // appScript 输出前端逻辑（同源脚本，供 CSP script-src 'self' 加载）。

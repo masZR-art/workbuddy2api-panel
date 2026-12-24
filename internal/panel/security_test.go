@@ -1,6 +1,8 @@
 package panel
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -70,8 +72,18 @@ func TestIndexReferencesExternalScript(t *testing.T) {
 	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/", nil))
 	body := rec.Body.String()
 
-	if !strings.Contains(body, `<script src="app.js"></script>`) {
-		t.Error("index.html must load app.js externally (inline script is blocked by CSP)")
+	for _, name := range []string{"app.js", "keys.js", "mobile.js", "mobile.css"} {
+		asset := httptest.NewRecorder()
+		p.ServeHTTP(asset, httptest.NewRequest("GET", "/panel/"+name, nil))
+		sum := sha256.Sum256(asset.Body.Bytes())
+		url := fmt.Sprintf("%s?v=%x", name, sum[:8])
+		tag := `<script src="` + url + `"></script>`
+		if name == "mobile.css" {
+			tag = `<link rel="stylesheet" href="` + url + `">`
+		}
+		if asset.Code != 200 || !strings.Contains(body, tag) {
+			t.Errorf("missing versioned external asset %s", name)
+		}
 	}
 	// 反例保护：出现内联 <script>...</script> 内容块即为回归
 	if strings.Contains(body, "<script>\n") || strings.Contains(body, "<script> ") {
