@@ -26,16 +26,21 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  GO_VERSION: '1.26.x'
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
       # ubuntu runner 自带 node → panel 包的 JS 运行时冒烟测试（TestAppJSTopLevelSmoke）会真实执行
       - run: go test ./...
+      - run: go vet ./...
+      - run: go test -race ./internal/apikeys ./internal/server -run 'TestRestartAndConcurrentChanges|TestFailedWritePreservesPolicy|TestInvocationKeys|TestModelListByKey'
 
   build:
     needs: test
@@ -50,10 +55,10 @@ jobs:
           - { goos: darwin, goarch: amd64, ext: .tar.gz }
           - { goos: darwin, goarch: arm64, ext: .tar.gz }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
 
       - name: 取源码版本号
         id: ver
@@ -64,7 +69,7 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: 0
-        run: go build -ldflags "-s -w" -o "wb2api${{ matrix.goos == 'windows' && '.exe' || '' }}" ./cmd/server
+        run: go build -trimpath -buildvcs=true -ldflags "-s -w" -o "wb2api${{ matrix.goos == 'windows' && '.exe' || '' }}" ./cmd/server
 
       # 版本串断言：二进制必须含源码 appVersion（防交叉编译矩阵里编错树/漏 ldflags）
       - name: 断言二进制版本串
@@ -75,6 +80,8 @@ jobs:
             exit 1
           fi
           echo "version assert OK: ${{ steps.ver.outputs.v }}"
+          go version -m "$BIN" | grep -F "vcs.revision=$GITHUB_SHA"
+          sha256sum "$BIN" > SHA256SUMS
 
       - name: 打包（windows=zip 三件套，其余=tar.gz）
         run: |
@@ -83,20 +90,21 @@ jobs:
           case "${{ matrix.goos }}" in
             windows)
               NAME="wb2api-panel-v${V}-windows-amd64.zip"
-              zip -q "$NAME" wb2api.exe config.example.json README.md
+              zip -q "$NAME" wb2api.exe config.example.json README.md SHA256SUMS
               ;;
             *)
               NAME="wb2api-panel-v${V}-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz"
-              tar czf "$NAME" wb2api config.example.json README.md
+              tar czf "$NAME" wb2api config.example.json README.md SHA256SUMS
               ;;
           esac
           echo "name=$NAME" >> "$GITHUB_ENV"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.name }}
           path: ${{ env.name }}
-          retention-days: 7
+          if-no-files-found: error
+          retention-days: 30
 
   # 仅 tag 触发：校验 tag == 源码版本（-ci 演练 tag 豁免）→ 汇总资产 → 建 Release
   publish:
