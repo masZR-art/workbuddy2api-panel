@@ -603,6 +603,46 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
     color: var(--ink-2); font-size: 12.5px; }
   .rm-row input { flex: 1; }
 
+/* 调用密钥 */
+.key-tools,.key-actions,.key-admin,.key-title {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.key-tools {margin:12px 0;color:var(--ink-2);font-size:13px}
+.key-tools .grow {flex:1}
+.key-tools:first-child {margin-top:0}
+.key-tools input:not([type=checkbox]) {flex:1;min-width:120px}
+.key-tools select {width:auto}
+#findKey {max-width:380px}
+.key-admin {padding:18px;justify-content:space-between}
+.key-help,.key-meta {font-size:12.5px;color:var(--ink-2);margin-top:6px;overflow-wrap:anywhere}
+#keyRows {margin:16px 0;border-block:1px solid var(--line)}
+.key-row {display:grid;grid-template-columns:minmax(160px,1fr) minmax(150px,1.2fr) minmax(125px,.7fr) auto;gap:18px;align-items:center;padding:19px 0;overflow-wrap:anywhere}
+.key-row + .key-row {border-top:1px solid var(--line-soft)}
+.key-row code,#newSecret,.key-option code {font-family:var(--mono);font-size:12.5px}
+.key-row summary {cursor:pointer;color:var(--accent)}
+.key-row details code {display:block;margin-top:4px}
+.key-actions {justify-content:flex-end;gap:6px}
+.key-empty {text-align:center;padding:34px 8px;color:var(--ink-2)}
+.key-dialog {margin:auto;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:14px;padding:22px;width:min(560px,94vw);max-height:92dvh;box-shadow:var(--shadow);overscroll-behavior:contain}
+.key-dialog::backdrop {background:rgba(7,10,19,.52);backdrop-filter:blur(3px)}
+.key-dialog h3 {margin-bottom:18px;font-size:18px}
+.key-dialog .key-actions {margin-top:18px}
+#keyError {color:var(--bad);margin-top:8px}
+#newSecret {margin-top:16px}
+#keyModels {overflow:auto;max-height:min(245px,30vh);border:1px solid var(--line);border-radius:9px}
+.key-option {display:flex;align-items:center;gap:10px;padding:9px 12px;cursor:pointer;overflow-wrap:anywhere}
+.key-option:hover {background:var(--surface-2)}
+.key-option:has(input:checked) {background:var(--accent-soft)}
+.key-option input {flex-shrink:0}
+.key-option span {margin-left:auto;font-size:12px;color:var(--ink-2)}
+@media(max-width:1100px) {
+ .key-row {grid-template-columns:1fr 1fr;gap:12px}
+ .key-row .key-actions {justify-content:flex-start}
+}
+@media(max-width:600px) {
+ .key-row {grid-template-columns:1fr}
+ .key-dialog {padding:16px}
+ .key-tools {gap:7px}
+ .key-admin {align-items:flex-start}
+}
 </style>
 <!-- 移动端适配：独立文件，必须在主 <style> 之后（@media 覆盖依赖层叠顺序） -->
 <link rel="stylesheet" href="mobile.css">
@@ -630,6 +670,9 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <li><a href="#models" data-view="models">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.8 14 5v6L8 14.2 2 11V5z"/><path d="M2 5l6 3.2L14 5M8 8.2v6"/></svg>
         模型与档位</a></li>
+      <li><a href="#keys" data-view="keys">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M6.8 9.2a4.1 4.1 0 1 1 2.1 2.1L6 14H2v-3h2V9.2Z"/><circle cx="11.3" cy="4.7" r=".6"/></svg>
+        密钥管理</a></li>
       <li><a href="#config" data-view="config">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.6v1.9M8 12.5v1.9M1.6 8h1.9M12.5 8h1.9M3.5 3.5l1.3 1.3M11.2 11.2l1.3 1.3M12.5 3.5l-1.3 1.3M4.8 11.2l-1.3 1.3"/></svg>
         配置</a></li>
@@ -933,6 +976,59 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       </div>
     </section>
 
+    <section class="view" id="view-keys" hidden>
+      <div class="box">
+        <header><h3>调用密钥</h3><span class="grow"></span><button class="primary" id="newKey" disabled>＋ 创建密钥</button></header>
+        <div class="pad">
+          <div class="key-tools">
+            <input type="search" id="findKey" placeholder="搜索名称、备注、尾号或模型" aria-label="搜索密钥">
+            <select id="keyFilter" aria-label="筛选密钥状态"><option value="">全部状态</option><option value="on">已启用</option><option value="off">已停用</option></select>
+            <span class="grow"></span><span id="keyCount" aria-live="polite"></span>
+          </div>
+          <div id="keyRows"></div>
+          <p class="key-help">调用密钥仅可访问模型列表和聊天接口。请求数从本次服务启动起统计，包含通过授权后失败的聊天请求。</p>
+        </div>
+      </div>
+      <div class="box key-admin">
+        <div><strong>原有管理密钥</strong><p class="key-help">可管理面板并调用全部开放模型。修改后，已使用它的客户端需要同步更新。</p></div>
+        <button id="adminKeyConfig">前往配置 ↗</button>
+      </div>
+      <dialog id="keyEditor" class="key-dialog" aria-labelledby="editorTitle">
+        <form id="keyForm">
+          <h3 id="editorTitle">创建密钥</h3>
+          <label class="fld"><span class="lb">名称</span><input id="keyName" required maxlength="64" placeholder="例如 MasZR AI" autocomplete="off"></label>
+          <label class="fld"><span class="lb">备注（可选）</span><input id="keyNote" maxlength="240" placeholder="用途或使用人"></label>
+          <div class="key-tools">
+            <strong>模型权限</strong><span class="grow"></span>
+            <label><input type="checkbox" id="keyEnabled"> 启用密钥</label>
+          </div>
+          <select id="keyScope" aria-label="模型权限"><option value="some">仅允许选中的模型</option><option value="all">全部开放模型（含今后新增）</option></select>
+          <div id="keySelection">
+            <div class="key-tools">
+              <input id="findModel" type="search" placeholder="搜索模型 ID 或名称" aria-label="搜索模型">
+              <select id="keyRealm" aria-label="区域"><option value="">全部区域</option><option value="global">国际版</option><option value="cn">国内版</option></select>
+            </div>
+            <div class="key-tools">
+              <span id="pickedCount" aria-live="polite"></span><span class="grow"></span>
+              <button type="button" class="xs" id="pickShown">选择筛选结果</button>
+              <button type="button" class="xs" id="pickNone">清空</button>
+            </div>
+            <div id="keyModels"></div>
+            <div class="key-tools"><input id="customModel" placeholder="手动添加完整 ID，如 global:glm-5.3-flash" aria-label="完整模型 ID"><button type="button" id="addModel">添加</button></div>
+            <p class="key-help" id="catalogNote"></p>
+          </div>
+          <p role="alert" id="keyError"></p>
+          <div class="key-actions"><button type="button" id="cancelKey">取消</button><button class="primary" id="saveKey">保存</button></div>
+        </form>
+      </dialog>
+      <dialog id="keyReceipt" class="key-dialog" aria-labelledby="receiptTitle">
+        <h3 id="receiptTitle">密钥已创建</h3>
+        <p>完整密钥只显示这一次，请立即复制并妥善保存。</p>
+        <input id="newSecret" readonly aria-label="新密钥" autocomplete="off">
+        <div class="key-actions"><button id="closeReceipt">完成</button><button class="primary" id="copySecret">复制密钥</button></div>
+      </dialog>
+    </section>
+
     <!-- 配置 -->
     <section class="view" id="view-config" hidden>
       <form id="cfgForm">
@@ -943,7 +1039,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
               <label class="fld"><span class="lb">监听地址</span>
                 <input name="listen" placeholder=":7863">
                 <span class="hint">改动需重启进程</span></label>
-              <label class="fld"><span class="lb">API 密钥</span>
+              <label class="fld"><span class="lb">API 密钥（管理密钥）</span>
                 <div class="inline"><input name="api_key" id="cfgKey" type="password" placeholder="留空 = 不鉴权">
                 <button type="button" class="xs" id="btnEye">显示</button></div>
                 <span class="hint">立即生效（含面板自身）</span></label>
@@ -1375,6 +1471,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 
 <div id="toasts"></div>
 
+<script src="keys.js"></script>
 <script src="app.js"></script>
 <script src="mobile.js"></script>
 </body>

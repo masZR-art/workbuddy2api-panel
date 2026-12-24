@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/apikeys"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/httpauth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
@@ -30,6 +31,7 @@ import (
 
 // Config handler 依赖。
 type Config struct {
+	Keys      *apikeys.Store
 	Pool      *pool.Pool
 	Upstream  *upstream.Client
 	APIKey    string // 空 = 不鉴权（静态值；与 Live 同时给出时 Live 优先）
@@ -140,11 +142,11 @@ func NewHandler(cfg Config) *Handler {
 		cfg.PromptMode = "custom" // 缺省 custom：网关自有提示词
 	}
 	h := &Handler{cfg: cfg, mux: http.NewServeMux()}
-	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
+	h.mux.HandleFunc("POST /v1/chat/completions", h.withModelAuth(h.chatCompletions))
 	// 联网搜索（Anthropic Messages 兼容形态，见 messages.go）。路径刻意不占用
 	// /v1/messages——那是 Anthropic 模型对话的标准路径，留给未来的 chat 转发。
 	h.mux.HandleFunc("POST /v1/search/messages", h.withAuth(h.messages))
-	h.mux.HandleFunc("GET /v1/models", h.withAuth(h.models))
+	h.mux.HandleFunc("GET /v1/models", h.withModelAuth(h.models))
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
 	h.mux.HandleFunc("GET /healthz", h.healthz)
 	if cfg.Panel != nil {
@@ -196,6 +198,40 @@ func (h *Handler) tracedRequest(r *http.Request) bool {
 // isSearchPath 判断是否为搜索端点。
 func isSearchPath(path string) bool {
 	return path == "/v1/search/messages"
+}
+
+type callKeyContext struct{}
+
+// Authorize and forward the same model even for duplicate JSON properties.
+// Go's struct decoder accepts case variants that other parsers may treat differently.
+func canonicalChatBody(body []byte) ([]byte, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return nil, err
+	}
+	for name := range fields {
+		if name != "model" && strings.EqualFold(name, "model") {
+			return nil, errors.New("ambiguous model field")
+		}
+	}
+	return json.Marshal(fields)
+}
+
+// Only the model endpoints accept invocation keys. Admin, status and search stay separate.
+func (h *Handler) withModelAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if httpauth.VerifyBearer(r, h.loadLive().APIKey) {
+			next(w, r)
+			return
+		}
+		if h.cfg.Keys != nil {
+			if key, ok := h.cfg.Keys.Authenticate(r); ok {
+				next(w, r.WithContext(context.WithValue(r.Context(), callKeyContext{}, key)))
+				return
+			}
+		}
+		writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "missing or invalid API key")
+	}
 }
 
 func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
@@ -307,9 +343,20 @@ const (
 // models 返回模型列表：纯动态（缓存 10min），失败/无号返回空列表（无静态兜底——
 // 拉不出目录即意味着上游不可用，假名单只会让客户端选到 11102 的模型）。
 func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	models := h.modelList()
+	if key, ok := r.Context().Value(callKeyContext{}).(apikeys.Key); ok {
+		visible := models[:0]
+		for _, entry := range models {
+			if key.Allows(entry["id"].(string)) {
+				visible = append(visible, entry)
+			}
+		}
+		models = visible
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
-		"data":   h.modelList(),
+		"data":   models,
 	})
 }
 
@@ -568,7 +615,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		Stream bool   `json:"stream"`
 		Model  string `json:"model"`
 	}
-	_ = json.Unmarshal(body, &peek)
+	key, scoped := r.Context().Value(callKeyContext{}).(apikeys.Key)
+	if scoped {
+		body, err = canonicalChatBody(body)
+		if err != nil || json.Unmarshal(body, &peek) != nil || peek.Model == "" {
+			writeOpenAIError(w, 400, "invalid_request", "a valid model is required")
+			return
+		}
+		if !key.Allows(peek.Model) {
+			writeOpenAIError(w, 403, "model_not_allowed", "model not allowed for this API key")
+			return
+		}
+	} else {
+		_ = json.Unmarshal(body, &peek)
+	}
 
 	// 工具名名单：上游在没有 tools 的请求里会把工具调用吐成原生标记文本
 	// （见 upstream/dsml.go），修复层用它做严格判定。名单来自「本请求声明的 tools」
@@ -590,6 +650,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 在途占满，或该域账号对这个模型 11102 后进入模型级负缓存）时，改用另一域再选一次；
 	// 显式 cn:/global: 前缀保持原语义，永不回退。
 	crossRealm := !realmExplicit && h.cfg.Pool.CrossDomainFallback()
+	hiddenModels := h.loadLive().HiddenModels
+	if scoped && crossRealm {
+		// A bare request with all-model access must also respect the other realm's exclusions.
+		_, hidden := hiddenModels[otherRealm(realm)+":"+bareModel]
+		crossRealm = !hidden
+	}
 
 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
 	st := newChatStat(time.Now(), body, peek.Stream)
@@ -603,7 +669,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// models.hidden 黑名单：点名调用直接拒绝，不打上游、不占选号。
 	// 与 /v1/models 的列表过滤对称（只藏列表不够，知道名字仍可硬调）。
-	if _, hide := h.loadLive().HiddenModels[realm+":"+bareModel]; hide {
+	if _, hide := hiddenModels[realm+":"+bareModel]; hide {
 		writeOpenAIErrorHint(w, http.StatusBadRequest, "model_unavailable",
 			"model is hidden by gateway configuration, try another model", "")
 		st.status = http.StatusBadRequest
@@ -611,6 +677,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if scoped {
+		h.cfg.Keys.RecordCall(key.ID)
+	}
 	tried := map[string]bool{}
 	var lastErr error
 	// modelBlock 记录本次是否因「模型级冷却」而选不到号（下方 acct==nil 分支填充）。

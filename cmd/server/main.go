@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/apikeys"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/credithist"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
@@ -73,6 +74,13 @@ func main() {
 		}
 	}
 
+	keys, err := apikeys.Open(stateSibling(cfg.StateFile, "api-keys.json"))
+	if err != nil {
+		log.Fatalf("load api keys: %v", err)
+	}
+	if cfg.APIKey == "" && len(keys.List()) > 0 {
+		log.Fatal("已配置调用密钥，请先设置管理密钥 api_key")
+	}
 	auths, err := auth.LoadDir(cfg.AuthDir)
 	if err != nil {
 		log.Fatalf("load auths: %v", err)
@@ -294,6 +302,7 @@ func main() {
 	log.Printf("[credithist] 积分历史已启用: %s", stateSibling(cfg.StateFile, "credit-history.json"))
 
 	pn := panel.New(panel.Config{
+		Keys:        keys,
 		Pool:        p,
 		Usage:       rec,
 		RequestLog:  requestLog,
@@ -328,6 +337,7 @@ func main() {
 	server.SetChatLogOutput(io.MultiWriter(os.Stdout, pn.Logs()))
 
 	h := server.NewHandler(server.Config{
+		Keys:         keys,
 		Pool:         p,
 		Upstream:     up,
 		APIKey:       cfg.APIKey,
@@ -480,6 +490,9 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		return nil, err
 	}
 
+	if live.Load().APIKey != "" && newCfg.APIKey == "" {
+		return nil, errors.New("不能通过面板清空管理密钥，否则将关闭访问控制")
+	}
 	// 3) 落盘（原子替换）。
 	out, err := json.MarshalIndent(merged, "", "  ")
 	if err != nil {

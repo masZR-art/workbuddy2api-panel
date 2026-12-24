@@ -21,6 +21,15 @@ var indexHTML []byte
 //go:embed app.js
 var appJS []byte
 
+//go:embed keys.js
+var keysJS []byte
+
+func (p *Panel) keysScript(w http.ResponseWriter, r *http.Request) {
+	setSecurityHeaders(w)
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	_, _ = w.Write(keysJS)
+}
+
 //go:embed mobile.css
 var mobileCSS []byte
 
