@@ -273,6 +273,23 @@ func TestRunCheckinReenablesCoolingAccount(t *testing.T) {
 	}
 }
 
+func TestScheduledKeepaliveSkipsFreshCN(t *testing.T) {
+	f := &fakeUpstream{}
+	srv := f.server()
+	defer srv.Close()
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "a", AccessToken: "old", RefreshToken: "rt", ExpiresAt: time.Now().Add(30 * 24 * time.Hour).Unix()})
+	s := New(Config{Pool: p, Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL}})
+	s.runBatch(context.Background(), []taskKind{taskKeepalive})
+	if f.refreshCalls.Load() != 0 {
+		t.Fatal("scheduled job rotated a fresh login")
+	}
+	s.RunKeepaliveNow()
+	if f.refreshCalls.Load() != 1 {
+		t.Fatal("manual refresh was skipped")
+	}
+}
+
 func TestRunKeepaliveRefreshesTokens(t *testing.T) {
 	f := &fakeUpstream{}
 	srv := f.server()
@@ -673,7 +690,6 @@ func TestPausedVsDisabledTaskParticipation(t *testing.T) {
 		t.Errorf("checkin calls=%d want 2（正常 + 暂停参与；禁用跳过）", got)
 	}
 }
-
 
 // TestPausedStillTravels 暂停号照常跑旅行：旅行是纯 RPC（状态/派出/领奖 +
 // 领养前置上报），不发模型对话，与「让位防风控」不冲突——唯一被跳过的

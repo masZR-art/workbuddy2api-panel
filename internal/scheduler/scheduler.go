@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -424,7 +425,7 @@ func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 			case taskActivity:
 				s.runActivity(ctx)
 			case taskKeepalive:
-				s.RunKeepaliveNow()
+				s.runKeepalive(ctx, true)
 			case taskBlackcat:
 				s.RunBlackcatNow()
 			case taskGrowth:
@@ -604,6 +605,10 @@ func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
 // 连续 sessionDeadThreshold 次（3 次）才禁用（P0-1：13 个 disabled 号全是历史误判）。
 // 刷新成功 → ClearSessionDead 清计数（错误判定的账号有复活路径）。
 func (s *Scheduler) RunKeepaliveNow() {
+	s.runKeepalive(context.Background(), false)
+}
+
+func (s *Scheduler) runKeepalive(ctx context.Context, scheduled bool) {
 	includeDisabled := s.includeDisabledInTasks()
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled && !includeDisabled {
@@ -612,6 +617,22 @@ func (s *Scheduler) RunKeepaliveNow() {
 		a := s.cfg.Pool.AuthByUID(st.UID)
 		if a == nil || a.RefreshTokenValue() == "" {
 			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if scheduled && !a.IsGlobal() {
+			const renewBefore = 7 * 24 * time.Hour
+			if !a.NeedsRefresh(renewBefore) || a.RefreshWait() > 0 {
+				continue
+			}
+			// 错开整点任务和相邻账号。在等待期间，请求路径可能已完成续期。
+			if !sleepCtx(ctx, 2*time.Second+rand.N(3*time.Second)) {
+				return
+			}
+			if !a.NeedsRefresh(renewBefore) {
+				continue
+			}
 		}
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
 			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
@@ -679,7 +700,7 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 				EarliestRemaining: earliestRemaining,
 				ExpiryBuckets:     poolExpiryBuckets(buckets),
 			})
-			}(a, st.UID)
+		}(a, st.UID)
 	}
 	wg.Wait()
 	s.lastBalanceRefresh.Store(time.Now().UnixNano())

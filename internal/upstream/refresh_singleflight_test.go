@@ -14,6 +14,38 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
 
+func TestCNRefreshCooldown(t *testing.T) {
+	var hits int
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		hits++
+		if hits > 1 {
+			return jsonResp(200, `{"code":0,"data":{"accessToken":"next","refreshToken":"new","expiresIn":3600}}`), nil
+		}
+		res := jsonResp(429, `{"msg":"too many requests"}`)
+		res.Header = http.Header{"Retry-After": {"300"}}
+		return res, nil
+	})
+	a := &auth.Auth{UID: "a", AccessToken: "old", RefreshToken: "refresh", ExpiresAt: time.Now().Add(time.Minute).Unix()}
+	for range 3 {
+		saved, err := c.RefreshForRequest(a, 10*time.Minute)
+		if err != nil || saved || hits != 1 || a.RefreshWait() < 299*time.Second {
+			t.Fatalf("expected live token and one refresh, saved=%v err=%v hits=%d", saved, err, hits)
+		}
+	}
+	a.ExpiresAt = 1
+	if _, err := c.RefreshForRequest(a, 10*time.Minute); err == nil || hits != 1 {
+		t.Fatal("expired credentials must fail without another request")
+	}
+	b := &auth.Auth{UID: "b", RefreshToken: "second"}
+	if err := c.RefreshToken(b); err != nil || hits != 2 {
+		t.Fatal("cooldown leaked to another account")
+	}
+	a.ClearRefreshLimit()
+	if saved, err := c.RefreshForRequest(a, time.Minute); err != nil || !saved || hits != 3 || a.AccessToken != "next" {
+		t.Fatal("renewal after cooldown failed")
+	}
+}
+
 // TestRefreshTokenSingleFlightPerAccount 验证同一账号并发 refresh 只打一次上游：
 // 上游对 refreshToken 反重放，第二发带已消费的 RT 会撞 12153 并把整条 RT 链作废
 // （issue #215，账号只能人工重登）。单飞失败时本用例会看到 hits>1 且集中报 12153。

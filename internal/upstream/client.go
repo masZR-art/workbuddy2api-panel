@@ -986,7 +986,16 @@ func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
 	}
 	if resp.StatusCode >= 400 {
 		kind := Classify(resp.StatusCode, string(raw))
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		retryAfter, _ := ParseRetryAfter(resp.Header)
+		if resp.StatusCode == http.StatusTooManyRequests {
+			value := resp.Header.Get("Retry-After")
+			if secs, err := strconv.ParseInt(value, 10, 32); err == nil && secs > 0 {
+				retryAfter = time.Duration(secs) * time.Second
+			} else if until, err := http.ParseTime(value); err == nil {
+				retryAfter = max(retryAfter, time.Until(until))
+			}
+		}
+		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200), RetryAfter: retryAfter}
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -1026,6 +1035,11 @@ const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
 //   - 12153 兜底：若磁盘 auth 文件已被其他进程（server + signin 双进程部署）刷新
 //     过，则采纳磁盘 token 重试一次——进程内单飞挡不住跨进程竞态。
 func (c *Client) RefreshToken(a *auth.Auth) error {
+	_, err := c.refresh(a, 0, true)
+	return err
+}
+
+func (c *Client) refresh(a *auth.Auth, skew time.Duration, force bool) (bool, error) {
 	key := a.UID
 	if key == "" {
 		// 无 UID 的临时 auth：退化为按对象指针去重，仍保证同一对象串行。
@@ -1038,16 +1052,21 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 	if f, ok := c.refreshInFlight[key]; ok {
 		c.refreshMu.Unlock()
 		<-f.done
-		return f.err
+		return f.err == nil, f.err
+	}
+	// 上一次换新的请求可能恰好已退出单飞，在发新请求前再检查一次。
+	if !force && !a.NeedsRefresh(skew) {
+		c.refreshMu.Unlock()
+		return false, nil
 	}
 	f := &refreshFlight{done: make(chan struct{})}
 	c.refreshInFlight[key] = f
 	c.refreshMu.Unlock()
 
-	err := c.refreshTokenOnce(a)
+	err := c.refreshWithCooldown(a)
 	if err != nil && isSessionDead(err) && adoptNewerTokensFromDisk(a) {
 		// 跨进程竞态：磁盘 RT 已被别的进程 rotate 过，用新 RT 再试一次。
-		err = c.refreshTokenOnce(a)
+		err = c.refreshWithCooldown(a)
 	}
 
 	// 先写结果再关 channel：等待者 <-f.done 之后读到的一定是最终 err。
@@ -1056,7 +1075,39 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 	c.refreshMu.Lock()
 	delete(c.refreshInFlight, key)
 	c.refreshMu.Unlock()
+	return err == nil, err
+}
+
+func (c *Client) refreshWithCooldown(a *auth.Auth) error {
+	if a.IsGlobal() {
+		return c.refreshTokenOnce(a)
+	}
+	if wait := a.RefreshWait(); wait > 0 {
+		return &Error{Kind: ErrSoftRate, Status: http.StatusTooManyRequests, RetryAfter: wait, Msg: "token refresh cooling down"}
+	}
+	err := c.refreshTokenOnce(a)
+	var ue *Error
+	if errors.As(err, &ue) && ue.Status == http.StatusTooManyRequests && ue.Kind == ErrSoftRate {
+		ue.RetryAfter = a.NoteRefreshLimit(ue.RetryAfter)
+	} else if err == nil {
+		a.ClearRefreshLimit()
+	}
 	return err
+}
+
+// RefreshForRequest 在提前续期被限流时仍允许使用有效的国内版访问令牌。
+// 返回值指明调用方是否需要持久化新凭证。过期或过期时间未知时保留错误。
+func (c *Client) RefreshForRequest(a *auth.Auth, skew time.Duration) (bool, error) {
+	if !a.NeedsRefresh(skew) {
+		return false, nil
+	}
+	refreshed, err := c.refresh(a, skew, false)
+	var ue *Error
+	if errors.As(err, &ue) && ue.Status == http.StatusTooManyRequests && ue.Kind == ErrSoftRate &&
+		!a.IsGlobal() && !a.NeedsRefresh(0) && a.AccessTokenValue() != "" {
+		return false, nil
+	}
+	return refreshed, err
 }
 
 // refreshFlight 是同一账号一次 refresh 的单飞票据：done 关闭即结果就绪。

@@ -940,21 +940,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		heldUID = acct.UID
 
 		// token 临近过期 → 先 refresh（失败冷却换号）
-		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
-			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
-				lastErr = err
-				var ue *upstream.Error
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
-				} else {
-					h.cfg.Pool.NoteError(acct.UID)
-				}
-				fail(acct.UID)
-				if !rotateBackoff(i, r.Context()) {
-					break // ctx 取消：终止轮转（refresh 失败换号退避）
-				}
-				continue
+		if refreshed, err := h.cfg.Upstream.RefreshForRequest(acct, h.cfg.RefreshSkew); err != nil {
+			lastErr = err
+			var ue *upstream.Error
+			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
+				h.cfg.Pool.Disable(acct.UID, "refresh session dead")
+			} else if ue != nil && ue.Kind == upstream.ErrSoftRate && ue.Status == http.StatusTooManyRequests && !acct.IsGlobal() {
+				h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, "", ue)
+			} else {
+				h.cfg.Pool.NoteError(acct.UID)
 			}
+			fail(acct.UID)
+			if !rotateBackoff(i, r.Context()) {
+				break // ctx 取消：终止轮转（refresh 失败换号退避）
+			}
+			continue
+		} else if refreshed {
 			if err := acct.SaveAtomic(); err != nil {
 				// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
 				log.Printf("ERR: [server] chat refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.Nickname), err)

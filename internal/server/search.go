@@ -76,23 +76,22 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		}
 		// token 临近过期先刷新：搜索与 chat 共用同一 accessToken，把过期 token
 		// 打到搜索端点会换回 401，被 applyErrorPolicy 当账号故障处置、误伤健康号。
-		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
-			if rerr := h.cfg.Upstream.RefreshToken(acct); rerr != nil {
-				h.cfg.Pool.Release(acct.UID)
-				lastErr = rerr
-				var ue *upstream.Error
-				if errors.As(rerr, &ue) {
-					lastStatus, lastKind = ue.Status, ue.Kind
-					h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, "", ue)
-				} else {
-					h.cfg.Pool.NoteFailures(acct.UID)
-					lastStatus = http.StatusServiceUnavailable
-				}
-				if !rotateBackoff(i, ctx) {
-					break
-				}
-				continue
+		if refreshed, rerr := h.cfg.Upstream.RefreshForRequest(acct, h.cfg.RefreshSkew); rerr != nil {
+			h.cfg.Pool.Release(acct.UID)
+			lastErr = rerr
+			var ue *upstream.Error
+			if errors.As(rerr, &ue) {
+				lastStatus, lastKind = ue.Status, ue.Kind
+				h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, "", ue)
+			} else {
+				h.cfg.Pool.NoteFailures(acct.UID)
+				lastStatus = http.StatusServiceUnavailable
 			}
+			if !rotateBackoff(i, ctx) {
+				break
+			}
+			continue
+		} else if refreshed {
 			if serr := acct.SaveAtomic(); serr != nil {
 				// 刷新成功但落盘失败：下次启动会拿旧 token，必须暴露。
 				log.Printf("ERR: [server] search refresh acct=%s: save auth failed: %v",

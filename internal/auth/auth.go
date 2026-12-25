@@ -24,6 +24,10 @@ type Auth struct {
 	// mu 串行化 RefreshToken 写与 SaveAtomic 读，防止并发写回半更新 token。
 	mu sync.Mutex
 
+	// 限流只影响当前登录的刷新请求，不写入账号凭证。
+	refreshAfter time.Time
+	refreshDelay time.Duration
+
 	AccessToken  string
 	RefreshToken string
 	ExpiresAt    int64 // Unix 秒
@@ -58,7 +62,7 @@ func (a *Auth) Unlock() { a.mu.Unlock() }
 // （client.go「第 2 段（锁内）：校验快照一致后写回」），而所有出站请求头构造
 // （ChatHeaders / BillingHeaders / fetchEnterpriseModels / fetchV3Models /
 // global_models）与调度器的 token 检查都在锁外直读这些字段。生产上两侧真会并发：
-// Scheduler.RunKeepaliveNow 定时对**每个**非禁用账号刷新（与是否有在途请求无关），
+// 定时保活可能与业务请求并发刷新同一账号，
 // 而 handler 正基于**同一个** *auth.Auth 指针构造请求头（Pool.AuthByUID/List 返回的
 // 就是池内同一个对象）。无同步直读构成数据竞争（go test -race 实证）。
 func (a *Auth) AccessTokenValue() string {
@@ -262,6 +266,30 @@ func jwtTokenSource(token string) string {
 func isGlobalDomain(d string) bool {
 	d = strings.ToLower(strings.TrimSpace(d))
 	return d == "workbuddy.ai" || strings.HasSuffix(d, ".workbuddy.ai")
+}
+
+// RefreshWait 返回当前登录距离可再次刷新还需等待的时间。
+func (a *Auth) RefreshWait() time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return max(0, time.Until(a.refreshAfter))
+}
+
+// NoteRefreshLimit 优先遵守服务端的等待时间，连续限流时逐步减少请求。
+func (a *Auth) NoteRefreshLimit(retryAfter time.Duration) time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.refreshDelay = min(30*time.Minute, max(time.Minute, a.refreshDelay*2))
+	delay := max(retryAfter, a.refreshDelay)
+	a.refreshAfter = time.Now().Add(delay)
+	return delay
+}
+
+func (a *Auth) ClearRefreshLimit() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.refreshAfter = time.Time{}
+	a.refreshDelay = 0
 }
 
 // NeedsRefresh 报告 token 是否将在 within 内过期（或已过期/无 expiry）。
