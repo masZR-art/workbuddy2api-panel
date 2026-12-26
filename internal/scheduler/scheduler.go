@@ -81,6 +81,7 @@ type Scheduler struct {
 	// schedMu 保护排程参数（时点/开关）；Reconfigure 可在运行期热改（面板保存配置时调用）。
 	// rearmSchedule/rearmBalance/rearmSweep 是「排程已变，立即重算」通知：Run 与
 	// 各周期循环各自消费，分别用独立 channel（同 channel 被多个 select 消费会丢信号）。
+	checkinMu     sync.Mutex
 	schedMu       sync.Mutex
 	rearmSchedule chan struct{}
 	rearmBalance  chan struct{}
@@ -419,7 +420,7 @@ func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 			defer wg.Done()
 			switch k {
 			case taskCheckin:
-				s.RunCheckinNow()
+				s.runCheckin(true)
 			case taskTravel:
 				s.RunTravelNow()
 			case taskActivity:
@@ -465,6 +466,13 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // 末尾追加连登管家（streak.go）：可兑换档位自动兑换 + 抽奖次数自动抽完——
 // 连登兑换按天数解锁，挂在每日签到后即「到天数那天自动完成兑换→抽奖闭环」。
 func (s *Scheduler) RunCheckinNow() {
+	s.runCheckin(false)
+}
+
+func (s *Scheduler) runCheckin(scheduled bool) {
+	s.checkinMu.Lock()
+	defer s.checkinMu.Unlock()
+
 	expiringSoon := s.ExpiringSoonWindow()
 	includeDisabled := s.includeDisabledInTasks()
 	for _, st := range s.cfg.Pool.List() {
@@ -475,10 +483,8 @@ func (s *Scheduler) RunCheckinNow() {
 		if a == nil || a.RefreshTokenValue() == "" {
 			continue
 		}
-		// D4 门控：realm=global 账号无签到体系，直接跳过（不发起任何上游调用，避免风控）。
-		// 经 auth.Realm() 统一判定：逃生门（global.enabled=false）下 global 账号被降级为 cn、
-		// 按 CN 处理——这是逃生门的刻意语义（纯 CN 部署锁死一切 global），与引用处一致。
-		if a.IsGlobal() {
+		// Global 个人号走与面板单号签到相同的分区路由。晚间仅补签未成功的账号。
+		if a.IsGlobal() && (!s.cfg.Upstream.GlobalEnabled || st.CheckinDone) {
 			continue
 		}
 		// 企业版无签到体系：上游对 POST /v2/billing/meter/daily-checkin 直接
@@ -486,20 +492,25 @@ func (s *Scheduler) RunCheckinNow() {
 		// 下方余额查询照常跑（企业额度走 get-enterprise-user-usage 口径，且是
 		// credit_floor 判定与面板额度展示的唯一数据源）。
 		if !a.IsEnterprise() {
-			if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
-				// "今天已签到"是幂等成功（上游对重复签到返回 code!=0），不再当失败打 error 行。
-				if upstream.IsAlreadyCheckin(err) {
-					s.cfg.Pool.NoteCheckinDone(st.UID)
-					log.Printf("checkin %s: 今天已签到（幂等）", logfmt.Label(st.UID, st.Nickname))
-				} else {
-					log.Printf("checkin %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+			source := "manual"
+			if scheduled {
+				source = "auto"
+				if st.LastCheckin != nil && !st.LastCheckin.Done &&
+					time.Unix(st.LastCheckin.At, 0).Format("2006-01-02") == time.Now().Format("2006-01-02") {
+					source = "retry"
 				}
-				// 其余业务错误也继续走余额查询
-			} else {
-				// 首次签到成功此前静默——排查「签到到底跑没跑」时无迹可循（幂等行只在
-				// 重复触发时出现），成功也落一行。
-				s.cfg.Pool.NoteCheckinDone(st.UID)
-				log.Printf("checkin %s: 签到成功", logfmt.Label(st.UID, st.Nickname))
+			}
+			err := s.cfg.Upstream.DailyCheckin(a)
+			done := err == nil || upstream.IsAlreadyCheckin(err)
+			s.cfg.Pool.RecordCheckin(st.UID, source, done)
+			label := logfmt.Label(st.UID, st.Nickname)
+			switch {
+			case err == nil:
+				log.Printf("checkin %s [%s]: 签到成功", label, source)
+			case done:
+				log.Printf("checkin %s [%s]: 今天已签到（幂等）", label, source)
+			default:
+				log.Printf("checkin %s [%s]: %v", label, source, err)
 			}
 		}
 		// 分桶查余额：配置窗口内的积分单独标记，同时记录最早未来到期批次与
@@ -560,7 +571,7 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 		// 点亮连登）；realmBase 路由/头由 upstream.billingJSON/BillingHeaders 按 realm 切，
 		// 无需改动 upstream。此处曾按「D4 门控：global 无活跃体系」跳过 global，实测该
 		// 判断不成立——国际版 /v2/report 可用，跳过即国际版账号永远点不亮连登（上游
-		// a190252 同口径修复）。checkin/travel 的 global 门控不受影响，仍跳过。
+		// a190252 同口径修复）。旅行仍仅对国内账号启用。
 		if !first {
 			if !sleepCtx(ctx, activityAccountDelay) {
 				return // 优雅停机：不等限速睡满，剩余账号下轮再报

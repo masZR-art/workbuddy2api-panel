@@ -53,14 +53,20 @@ func (p *Pool) SetNickname(uid, nickname string) bool {
 // NoteCheckinDone 标记账号今日已签到（签到成功与上游"今天已签到"幂等拒绝均算）。
 // 记录本地日期，跨零点自然过期；不触碰冷却/禁用状态（签到与冷却域正交）。
 func (p *Pool) NoteCheckinDone(uid string) {
+	p.RecordCheckin(uid, "manual", true)
+}
+
+// RecordCheckin preserves an earlier success even if a later manual retry fails.
+func (p *Pool) RecordCheckin(uid, source string, done bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
-		day := time.Now().Format("2006-01-02")
-		if e.lastCheckinDay != day {
-			e.lastCheckinDay = day
-			p.dirty.Store(true)
+		now := time.Now()
+		if done {
+			e.lastCheckinDay = now.Format("2006-01-02")
 		}
+		e.lastCheckin = &CheckinResult{Source: source, At: now.Unix(), Done: done}
+		p.dirty.Store(true)
 	}
 }
 

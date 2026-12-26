@@ -47,7 +47,7 @@ func TestCheckinDonePersists(t *testing.T) {
 	}
 	p2 := New(fp)
 	p2.Add(&auth.Auth{UID: "u1"})
-	if st, _ := p2.Status("u1"); !st.CheckinDone {
+	if st, _ := p2.Status("u1"); !st.CheckinDone || st.LastCheckin == nil || st.LastCheckin.Source != "manual" || !st.LastCheckin.Done {
 		t.Fatal("重启后当日已签状态丢失")
 	}
 }

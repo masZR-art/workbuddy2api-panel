@@ -637,12 +637,13 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 		checkinMsg = err.Error() // "今天已签到"等业务错误照常查余额
 		// 幂等拒绝同样是「今日已签」，标记后按钮显示「已签」。
 		if upstream.IsAlreadyCheckin(err) {
-			p.cfg.Pool.NoteCheckinDone(uid)
 			checkinDone = true
 		}
 	} else {
-		p.cfg.Pool.NoteCheckinDone(uid)
 		checkinDone = true
+	}
+	if !a.IsEnterprise() {
+		p.cfg.Pool.RecordCheckin(uid, "manual", checkinDone)
 	}
 	resp := map[string]any{"ok": true, "checkin_done": checkinDone}
 	if a.IsEnterprise() {
@@ -730,7 +731,7 @@ func (p *Panel) checkinAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	go p.cfg.Scheduler.RunCheckinNow()
-	log.Printf("panel: 手动全量签到已触发（含猫猫旅行）")
+	log.Printf("panel: 手动全量签到已触发")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
 }
 

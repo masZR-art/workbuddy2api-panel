@@ -579,33 +579,56 @@ func TestRunActivityNowGlobalErrorDoesNotSkipCN(t *testing.T) {
 	}
 }
 
-// TestCheckinStillSkipsGlobal 回归护栏：本次只放开活跃上报，签到仍跳过 global
-// （上游 a190252 明确「checkin/travel 门控不动」）。误删该 gate 会让国际版去打
-// CN 专属签到端点。
-func TestCheckinStillSkipsGlobal(t *testing.T) {
+func TestGlobalCheckinRetriesOnlyUntilConfirmed(t *testing.T) {
 	withGlobalSwitch(t)
-	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		w.Write([]byte(`{"code":0,"data":{}}`))
+	var attempts atomic.Int32
+	global := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/billing/meter/daily-checkin":
+			if r.Method != http.MethodPost {
+				t.Errorf("checkin method = %s", r.Method)
+			}
+			if attempts.Add(1) == 1 {
+				w.Write([]byte(`{"code":40001,"msg":"not available"}`))
+				return
+			}
+			w.Write([]byte(`{"code":0,"data":{}}`))
+		case "/billing/meter/get-user-resource":
+			w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":500}]}}}}`))
+		default:
+			t.Errorf("unexpected Global path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
 	}))
-	defer srv.Close()
+	defer global.Close()
+	cn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("Global check-in reached CN: %s", r.URL.Path)
+		http.NotFound(w, r)
+	}))
+	defer cn.Close()
 
 	p := pool.New("")
 	p.Add(globalAccount(t, "g1"))
+	p.Add(globalAccount(t, "manual"))
+	p.NoteCheckinDone("manual")
 	up := &upstream.Client{
-		HTTP:              srv.Client(),
+		HTTP:              global.Client(),
 		GlobalEnabled:     true,
-		ChatBaseCN:        srv.URL,
-		BillingBaseCN:     srv.URL,
-		ChatBaseGlobal:    srv.URL,
-		BillingBaseGlobal: srv.URL,
+		BillingBaseCN:     cn.URL,
+		BillingBaseGlobal: global.URL,
 	}
 	s := New(Config{Pool: p, Upstream: up})
 
-	s.RunCheckinNow()
-
-	if n := hits.Load(); n != 0 {
-		t.Errorf("checkin global 上游调用=%d want 0（签到仍应跳过 global）", n)
+	s.runBatch(context.Background(), []taskKind{taskCheckin})
+	if st, _ := p.Status("g1"); st.CheckinDone || st.LastCheckin == nil || st.LastCheckin.Source != "auto" || attempts.Load() != 1 {
+		t.Fatalf("failed check-in: done=%v attempts=%d", st.CheckinDone, attempts.Load())
+	}
+	s.runBatch(context.Background(), []taskKind{taskCheckin})
+	if st, _ := p.Status("g1"); !st.CheckinDone || st.LastCheckin == nil || st.LastCheckin.Source != "retry" || st.Credits != 500 {
+		t.Fatalf("retry: done=%v credits=%d", st.CheckinDone, st.Credits)
+	}
+	s.runBatch(context.Background(), []taskKind{taskCheckin})
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("check-in attempts = %d, want 2", got)
 	}
 }

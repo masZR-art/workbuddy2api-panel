@@ -67,6 +67,13 @@ type ExpiryBucket struct {
 	Remain   int64     `json:"remain"`
 }
 
+// CheckinResult records only the outcome and source, never upstream response text.
+type CheckinResult struct {
+	Source string `json:"source"`
+	At     int64  `json:"at"`
+	Done   bool   `json:"done"`
+}
+
 // Status 单个账号对外暴露的状态（脱敏）。
 type Status struct {
 	UID          string `json:"uid"`
@@ -112,7 +119,8 @@ type Status struct {
 	LastSuccessTime time.Time  `json:"last_success,omitempty"`
 	LastErrTime     time.Time  `json:"last_err,omitempty"`
 	// CheckinDone 本地今日已签到（签到成功或上游"今天已签到"幂等拒绝均算）。
-	// global 域账号无签到体系，恒为 false。面板签到按钮据此显示 签到/已签。
+	// 面板据此显示「签到」或「已签」，Global 排程据此补签。
+	LastCheckin *CheckinResult `json:"last_checkin,omitempty"`
 	CheckinDone bool        `json:"checkin_done,omitempty"`
 	TokenUsage  TokenUsage  `json:"token_usage,omitempty"`
 	// ModelCosts 每模型实测成本台账（P1-anti-monopoly 可观测性）：运维据此自查
@@ -212,6 +220,7 @@ type entry struct {
 	// lastCheckinDay 最近一次签到成功的本地日期（"2006-01-02"）。签到成功与上游
 	// 幂等拒绝（"今天已签到"）都算；statusOf 据此输出 CheckinDone 供面板按钮显示
 	// 签到/已签。持久化：跨重启不丢当日状态。
+	lastCheckin *CheckinResult
 	lastCheckinDay string
 	coolKind       CoolKind
 	until          time.Time // 冷却截止（即时冷却：CoolSoft 429 / CoolHard 余额耗尽）
@@ -449,6 +458,7 @@ type stateAccount struct {
 	LastErr        time.Time  `json:"last_err,omitempty"`
 	// LastCheckinDay 最近一次签到成功的本地日期（entry.lastCheckinDay 同源）。
 	// 持久化以保留「当日已签」状态：签到后重启，面板按钮不回退成「签到」。
+	LastCheckin *CheckinResult `json:"last_checkin,omitempty"`
 	LastCheckinDay string     `json:"last_checkin_day,omitempty"`
 	TokenUsage     TokenUsage `json:"token_usage,omitempty"`
 	// 运行态计数（soft_streak/session_dead_fails/credits_expiring）不用 omitempty：
